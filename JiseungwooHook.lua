@@ -102,7 +102,7 @@ local STATE = {
 	heOn = false, heSel = "impact", heDur = 2, heWeld = false, heUseColor = false, heColor = Color3.fromRGB(255, 255, 255),
 	hnOn = false, hnLife = 0.5, hnCustom = false, hnText = "hit {name} for {damage} at {part} with {weapon}",
 	indAmmo = false, indRage = false, indColor = Color3.fromRGB(255, 255, 255), indOffsetY = 25,
-	tuiOn = false, thOn = false, thFill = Color3.fromRGB(255, 255, 255), thOutline = Color3.fromRGB(255, 255, 255),
+	tuiOn = false, tuiX = 50, tuiY = 72, tuiScale = 85, tuiAccent = Color3.fromRGB(255, 70, 110), skCompat = false, thOn = false, thFill = Color3.fromRGB(255, 255, 255), thOutline = Color3.fromRGB(255, 255, 255),
 	ctOn = false, ctColor = Color3.fromRGB(220, 180, 40), ctLife = 1,
 	aaOn = false, aaPitch = "disabled", aaPitchAngle = 0, aaYaw = "disabled", aaYawAngle = 0,
 	-- auto queue and loadout (ported from the ue file); the four weapon names are filled from the game's item list when the tab is built
@@ -18941,6 +18941,337 @@ PF.hfx = (function()
 	return HFX
 end)()
 
+-- ---------------------------------------------------------------- target hud (ported from the Solix Hub TargetHud panel)
+--  avatar, name and chips (rank, level, win streak, device), health, damage dealt / taken with ratio, and the loadout of the target.
+PF.th = (function()
+	local TH = { dead = false, built = nil, target = nil, dealt = 0, taken = 0, lastHp = nil, lastLocalHp = nil, chipSig = nil, slotSig = nil, nextSlow = 0 }
+	local DEVICES = { touch = "mobile", mousekeyboard = "desktop", gamepad = "controller", vr = "vr" }
+	local WIDTH, PAD = 330, 12
+	local C_PANEL, C_ELEM, C_LINE, C_DIM, C_TEXT = Color3.fromRGB(16, 16, 20), Color3.fromRGB(30, 30, 36), Color3.fromRGB(62, 62, 74), Color3.fromRGB(150, 150, 162), Color3.fromRGB(235, 235, 240)
+
+	local function make(class, props, parent)
+		local inst = Instance.new(class)
+		for key, value in pairs(props) do
+			inst[key] = value
+		end
+		inst.Parent = parent
+		return inst
+	end
+	local function corner(parent, radius)
+		return make("UICorner", { CornerRadius = UDim.new(0, radius) }, parent)
+	end
+	local function vlist(parent, gap)
+		return make("UIListLayout", { Padding = UDim.new(0, gap), SortOrder = Enum.SortOrder.LayoutOrder }, parent)
+	end
+	local function label(parent, props)
+		local base = { BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 13, TextColor3 = C_TEXT, TextXAlignment = Enum.TextXAlignment.Left, RichText = true }
+		for key, value in pairs(props) do
+			base[key] = value
+		end
+		return make("TextLabel", base, parent)
+	end
+	local function hex(color)
+		return string.format("#%02x%02x%02x", math.floor(color.R * 255 + 0.5), math.floor(color.G * 255 + 0.5), math.floor(color.B * 255 + 0.5))
+	end
+	local function accent()
+		return typeof(STATE.tuiAccent) == "Color3" and STATE.tuiAccent or Color3.fromRGB(255, 70, 110)
+	end
+
+	local function build()
+		local gui = make("ScreenGui", { Name = "JSW_TargetHud", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 51 }, getContainer())
+		local holder = make("Frame", { BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0), Size = UDim2.fromOffset(WIDTH, 0), AutomaticSize = Enum.AutomaticSize.Y, Visible = false }, gui)
+		local scale = make("UIScale", {}, holder)
+		local panel = make("Frame", { BackgroundColor3 = C_PANEL, BackgroundTransparency = 0.08, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y }, holder)
+		corner(panel, 6)
+		make("UIStroke", { Color = C_LINE, Transparency = 0.35, Thickness = 1 }, panel)
+		make("UIPadding", { PaddingTop = UDim.new(0, PAD), PaddingBottom = UDim.new(0, PAD), PaddingLeft = UDim.new(0, PAD), PaddingRight = UDim.new(0, PAD) }, panel)
+		vlist(panel, 12)
+
+		-- identity: avatar, name, chips
+		local identity = make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 46), LayoutOrder = 1 }, panel)
+		make("UIListLayout", { Padding = UDim.new(0, 12), FillDirection = Enum.FillDirection.Horizontal, SortOrder = Enum.SortOrder.LayoutOrder }, identity)
+		local avatar = make("ImageLabel", { BackgroundColor3 = C_ELEM, BorderSizePixel = 0, Size = UDim2.fromOffset(46, 46), LayoutOrder = 1 }, identity)
+		corner(avatar, 4)
+		local text = make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, -58, 1, 0), LayoutOrder = 2 }, identity)
+		vlist(text, 6)
+		local name = label(text, { Font = Enum.Font.GothamBold, TextSize = 16, Size = UDim2.new(1, 0, 0, 18), TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = 1 })
+		local chips = make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 20), LayoutOrder = 2 }, text)
+		make("UIListLayout", { Padding = UDim.new(0, 4), FillDirection = Enum.FillDirection.Horizontal, Wraps = true, SortOrder = Enum.SortOrder.LayoutOrder }, chips)
+
+		-- health
+		local health = make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 2 }, panel)
+		vlist(health, 5)
+		local hrow = make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 16), LayoutOrder = 1 }, health)
+		label(hrow, { Text = "Health", TextColor3 = C_DIM, Size = UDim2.new(0.5, 0, 1, 0) })
+		local hvalue = label(hrow, { TextXAlignment = Enum.TextXAlignment.Right, Size = UDim2.new(1, 0, 1, 0), Text = "100 / 100" })
+		local hbar = make("Frame", { BackgroundColor3 = C_ELEM, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 6), LayoutOrder = 2 }, health)
+		corner(hbar, 2)
+		local hfill = make("Frame", { BackgroundColor3 = accent(), BorderSizePixel = 0, Size = UDim2.new(1, 0, 1, 0) }, hbar)
+		corner(hfill, 2)
+
+		-- damage dealt / taken
+		local damage = make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 3 }, panel)
+		vlist(damage, 5)
+		local drow = make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 16), LayoutOrder = 1 }, damage)
+		local dealtL = label(drow, { Size = UDim2.new(0.34, 0, 1, 0), TextColor3 = C_DIM })
+		local ratioL = label(drow, { Size = UDim2.new(0.32, 0, 1, 0), Position = UDim2.new(0.34, 0, 0, 0), TextXAlignment = Enum.TextXAlignment.Center, TextColor3 = C_DIM })
+		local takenL = label(drow, { Size = UDim2.new(0.34, 0, 1, 0), Position = UDim2.new(0.66, 0, 0, 0), TextXAlignment = Enum.TextXAlignment.Right, TextColor3 = C_DIM })
+		local dbar = make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 6), LayoutOrder = 2 }, damage)
+		local dealtF = make("Frame", { BackgroundColor3 = accent(), BorderSizePixel = 0, Size = UDim2.new(0.5, -2, 1, 0) }, dbar)
+		corner(dealtF, 2)
+		local takenF = make("Frame", { BackgroundColor3 = C_LINE, BorderSizePixel = 0, Position = UDim2.new(0.5, 1, 0, 0), Size = UDim2.new(0.5, -1, 1, 0) }, dbar)
+		corner(takenF, 2)
+
+		-- loadout
+		local loadout = make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 34), LayoutOrder = 4, Visible = false }, panel)
+		make("UIListLayout", { Padding = UDim.new(0, 6), FillDirection = Enum.FillDirection.Horizontal, SortOrder = Enum.SortOrder.LayoutOrder }, loadout)
+
+		TH.built = {
+			gui = gui, holder = holder, scale = scale, avatar = avatar, name = name, chips = chips, hvalue = hvalue, hfill = hfill,
+			hbar = hbar, dealtL = dealtL, ratioL = ratioL, takenL = takenL, dealtF = dealtF, takenF = takenF, loadout = loadout, slotFrames = {},
+		}
+		return TH.built
+	end
+	local function ui()
+		local b = TH.built
+		if b and b.gui and b.gui.Parent then
+			return b
+		end
+		return build()
+	end
+
+	local function localHealth()
+		local char = LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		return hum and hum.Health or nil
+	end
+	local function fighterOf(player)
+		local duelers = espDuelers()
+		local dueler = duelers and duelers[player]
+		local fighter = type(dueler) == "table" and dueler.ClientFighter
+		return type(fighter) == "table" and fighter or nil
+	end
+	local function deviceOf(player, fighter)
+		local value
+		if fighter and type(fighter.Get) == "function" then
+			local ok, got = pcall(fighter.Get, fighter, "Controls")
+			if ok and type(got) == "string" and got ~= "" then
+				value = got
+			end
+		end
+		value = value or (typeof(player) == "Instance" and player:GetAttribute("Controls")) or nil
+		if type(value) ~= "string" or value == "" then
+			return nil
+		end
+		local lower = string.lower(value)
+		return DEVICES[lower] or lower
+	end
+	local function itemsOf(fighter)
+		if not fighter then
+			return nil
+		end
+		local items = rawget(fighter, "Items")
+		if type(items) ~= "table" and type(fighter.Get) == "function" then
+			local ok, got = pcall(fighter.Get, fighter, "Items")
+			if ok and type(got) == "table" then
+				items = got
+			end
+		end
+		return type(items) == "table" and items or nil
+	end
+
+	local function setChips(b, list)
+		local sig = table.concat(list, "|")
+		if sig == TH.chipSig then
+			return
+		end
+		TH.chipSig = sig
+		for _, child in ipairs(b.chips:GetChildren()) do
+			if child:IsA("TextLabel") then
+				child:Destroy()
+			end
+		end
+		for index, text in ipairs(list) do
+			local chip = label(b.chips, {
+				Text = text, TextSize = 12, BackgroundTransparency = 0, BackgroundColor3 = C_ELEM, AutomaticSize = Enum.AutomaticSize.XY,
+				Size = UDim2.fromOffset(0, 18), TextXAlignment = Enum.TextXAlignment.Center, TextColor3 = C_DIM, LayoutOrder = index,
+			})
+			corner(chip, 3)
+			make("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6) }, chip)
+		end
+		b.chips.Size = UDim2.new(1, 0, 0, #list > 0 and 20 or 0)
+	end
+
+	-- slots of the target: the four item slots with the equipped one opened up (name and ammo)
+	local function readSlots(player, fighter)
+		local slots, equipped = {}, nil
+		local items = itemsOf(fighter)
+		local current = fighter and rawget(fighter, "EquippedItem") or nil
+		if items then
+			for index = 1, 4 do
+				local item = items[index]
+				if type(item) == "table" then
+					slots[#slots + 1] = item
+					if item == current then
+						equipped = #slots
+					end
+				end
+			end
+		end
+		if #slots == 0 then
+			local item = equippedOf(player)
+			if item then
+				slots[1], equipped = item, 1
+			end
+		end
+		return slots, equipped or 1
+	end
+	local function slotName(item)
+		return type(item.Name) == "string" and item.Name or (type(item.Info) == "table" and type(item.Info.Name) == "string" and item.Info.Name) or "weapon"
+	end
+	local function setLoadout(b, slots, equipped)
+		local names = {}
+		for i, item in ipairs(slots) do
+			names[i] = slotName(item)
+		end
+		local sig = table.concat(names, "|") .. "#" .. tostring(equipped)
+		if sig ~= TH.slotSig then
+			TH.slotSig = sig
+			for _, frame in ipairs(b.slotFrames) do
+				frame:Destroy()
+			end
+			b.slotFrames = {}
+			local total = WIDTH - PAD * 2
+			local activeWidth = total - (#slots - 1) * 40
+			for i, item in ipairs(slots) do
+				local active = i == equipped
+				local frame = make("Frame", { BackgroundColor3 = C_ELEM, BorderSizePixel = 0, Size = UDim2.fromOffset(active and activeWidth or 34, 34), LayoutOrder = i }, b.loadout)
+				corner(frame, 4)
+				make("UIStroke", { Color = active and accent() or C_LINE, Transparency = active and 0.2 or 0.5, Thickness = 1 }, frame)
+				label(frame, {
+					Text = active and slotName(item) or tostring(i), TextColor3 = active and C_TEXT or C_DIM, Position = UDim2.fromOffset(active and 10 or 0, 0),
+					Size = active and UDim2.new(1, -70, 1, 0) or UDim2.new(1, 0, 1, 0), TextXAlignment = active and Enum.TextXAlignment.Left or Enum.TextXAlignment.Center,
+					TextTruncate = Enum.TextTruncate.AtEnd,
+				})
+				if active then
+					label(frame, { Name = "Ammo", Text = "", TextXAlignment = Enum.TextXAlignment.Right, Position = UDim2.new(1, -10, 0, 0), AnchorPoint = Vector2.new(1, 0), Size = UDim2.new(0, 60, 1, 0), TextColor3 = C_DIM })
+				end
+				b.slotFrames[#b.slotFrames + 1] = frame
+			end
+			b.loadout.Visible = #slots > 0
+		end
+		TH.activeItem = slots[equipped]
+	end
+	local function updateAmmo(b)
+		local item = TH.activeItem
+		for _, frame in ipairs(b.slotFrames) do
+			local ammoLabel = frame:FindFirstChild("Ammo")
+			if ammoLabel and item then
+				local ammo, max = ammoOf(item)
+				ammoLabel.Text = ammo and string.format("%d <font color=\"#969696\">/ %d</font>", ammo, max) or ""
+			end
+		end
+	end
+
+	function TH.hide()
+		TH.target, TH.lastHp, TH.lastLocalHp = nil, nil, nil
+		if TH.built and TH.built.holder then
+			TH.built.holder.Visible = false
+		end
+	end
+
+	function TH.update(best)
+		if TH.dead then
+			return
+		end
+		if not STATE.tuiOn or not best or not best.player then
+			TH.hide()
+			return
+		end
+		local b = ui()
+		local player, hum = best.player, best.hum
+		local now = os.clock()
+		local targetKey = best.char or player
+		local isPlayer = typeof(player) == "Instance"
+		if TH.target ~= targetKey then
+			TH.target, TH.dealt, TH.taken = targetKey, 0, 0
+			TH.lastHp, TH.lastLocalHp = hum.Health, localHealth()
+			TH.chipSig, TH.slotSig, TH.nextSlow = nil, nil, 0
+			b.name.Text = player.DisplayName ~= "" and player.DisplayName or player.Name
+			b.avatar.Image = isPlayer and string.format("rbxthumb://type=AvatarHeadShot&id=%d&w=150&h=150", player.UserId) or ""
+		end
+		local hp = hum.Health
+		if TH.lastHp and hp < TH.lastHp then
+			TH.dealt = TH.dealt + (TH.lastHp - hp)
+		end
+		TH.lastHp = hp
+		local mine = localHealth()
+		if TH.lastLocalHp and mine and mine < TH.lastLocalHp then
+			TH.taken = TH.taken + (TH.lastLocalHp - mine)
+		end
+		TH.lastLocalHp = mine
+
+		local holder = b.holder
+		holder.Visible = true
+		holder.Position = UDim2.fromScale(math.clamp(tonumber(STATE.tuiX) or 50, 0, 100) / 100, math.clamp(tonumber(STATE.tuiY) or 72, 0, 100) / 100)
+		b.scale.Scale = math.clamp((tonumber(STATE.tuiScale) or 85) / 100, 0.5, 2.5)
+		local color = accent()
+		b.hfill.BackgroundColor3 = color
+		b.dealtF.BackgroundColor3 = color
+
+		local maxHp = math.max(hum.MaxHealth, 1)
+		b.hvalue.Text = string.format("<b>%d</b> <font color=\"#969696\">/ %d</font>", math.floor(hp + 0.5), math.floor(maxHp + 0.5))
+		b.hfill.Size = UDim2.new(math.clamp(hp / maxHp, 0, 1), 0, 1, 0)
+
+		local total = TH.dealt + TH.taken
+		local frac = total > 0 and TH.dealt / total or 0.5
+		b.dealtF.Size = UDim2.new(frac, -2, 1, 0)
+		b.takenF.Position = UDim2.new(frac, 1, 0, 0)
+		b.takenF.Size = UDim2.new(1 - frac, -1, 1, 0)
+		local ratio = TH.taken > 0 and TH.dealt / TH.taken or TH.dealt
+		b.dealtL.Text = string.format("<font color=\"%s\"><b>%d</b></font> dealt", hex(color), math.floor(TH.dealt + 0.5))
+		b.ratioL.Text = string.format("ratio <b>%.2f</b>", ratio)
+		b.takenL.Text = string.format("taken <b>%d</b>", math.floor(TH.taken + 0.5))
+
+		if now >= TH.nextSlow then -- chips and loadout change rarely, they are read twice a second
+			TH.nextSlow = now + 0.5
+			local fighter = fighterOf(player)
+			local chips = {}
+			local elo = (isPlayer and player:GetAttribute("DisplayELO") or nil)
+			if elo ~= nil then
+				chips[#chips + 1] = "ELO " .. tostring(elo)
+			end
+			local level = (isPlayer and player:GetAttribute("Level") or nil)
+			if level ~= nil then
+				chips[#chips + 1] = "lvl " .. tostring(level)
+			end
+			local streak = (isPlayer and player:GetAttribute("StatisticDuelsWinStreak") or nil)
+			if type(streak) == "number" and streak > 0 then
+				chips[#chips + 1] = tostring(streak) .. " win streak"
+			end
+			local device = deviceOf(player, fighter)
+			if device then
+				chips[#chips + 1] = device
+			end
+			setChips(b, chips)
+			local slots, equipped = readSlots(player, fighter)
+			setLoadout(b, slots, equipped)
+		end
+		updateAmmo(b)
+	end
+
+	function TH.shutdown()
+		TH.dead = true
+		if TH.built and TH.built.gui then
+			pcall(function()
+				TH.built.gui:Destroy()
+			end)
+		end
+		TH.built = nil
+	end
+	return TH
+end)()
+
 -- ---------------------------------------------------------------- feedback visuals (ported from the ue hit sounds / hit effects / notify / indicators / target UI / highlight / custom tracer options)
 -- Rivals gives no hit event here, so a hit is inferred: an enemy humanoid loses health within 1.2 s of a shot of yours (ammo dropped or the mouse button pressed).
 PF.hx = (function()
@@ -18967,7 +19298,7 @@ PF.hx = (function()
 		Debris:AddItem(sound, 4)
 	end
 
-	local gui, indLabel, tuiFrame, tuiName, tuiBarBg, tuiBar, noteHolder
+	local gui, indLabel, noteHolder
 	local function ensureGui()
 		if gui and gui.Parent then
 			return
@@ -18987,34 +19318,6 @@ PF.hx = (function()
 		indLabel.TextStrokeTransparency = 0.4
 		indLabel.TextColor3 = Color3.new(1, 1, 1)
 		indLabel.Parent = gui
-		tuiFrame = Instance.new("Frame")
-		tuiFrame.AnchorPoint = Vector2.new(0.5, 0)
-		tuiFrame.Position = UDim2.new(0.5, 0, 0.12, 0)
-		tuiFrame.Size = UDim2.fromOffset(190, 44)
-		tuiFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
-		tuiFrame.BackgroundTransparency = 0.25
-		tuiFrame.BorderSizePixel = 0
-		tuiFrame.Visible = false
-		tuiFrame.Parent = gui
-		Instance.new("UICorner", tuiFrame).CornerRadius = UDim.new(0, 6)
-		tuiName = Instance.new("TextLabel")
-		tuiName.BackgroundTransparency = 1
-		tuiName.Size = UDim2.new(1, 0, 0, 22)
-		tuiName.Font = Enum.Font.GothamBold
-		tuiName.TextSize = 14
-		tuiName.TextColor3 = Color3.new(1, 1, 1)
-		tuiName.Parent = tuiFrame
-		tuiBarBg = Instance.new("Frame")
-		tuiBarBg.Position = UDim2.new(0, 10, 0, 28)
-		tuiBarBg.Size = UDim2.new(1, -20, 0, 8)
-		tuiBarBg.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
-		tuiBarBg.BorderSizePixel = 0
-		tuiBarBg.Parent = tuiFrame
-		tuiBar = Instance.new("Frame")
-		tuiBar.Size = UDim2.new(1, 0, 1, 0)
-		tuiBar.BackgroundColor3 = Color3.fromRGB(80, 255, 120)
-		tuiBar.BorderSizePixel = 0
-		tuiBar.Parent = tuiBarBg
 		noteHolder = Instance.new("Frame")
 		noteHolder.BackgroundTransparency = 1
 		noteHolder.AnchorPoint = Vector2.new(0.5, 0)
@@ -19041,34 +19344,39 @@ PF.hx = (function()
 				end
 			end
 		end
-		-- training dummies and other NPCs: any humanoid in the workspace that is not a player character
-		if STATE.hxDummies ~= false then
-			local now = tick()
-			if now - (HX.dummyScan or 0) > 1.5 then
-				HX.dummyScan = now
-				local found = {}
-				local viewModels = Workspace:FindFirstChild("ViewModels")
-				pcall(function()
-					for _, d in ipairs(Workspace:GetDescendants()) do
-						if d.ClassName == "Humanoid" then
-							local model = d.Parent
-							if model and model:IsA("Model") and not Players:GetPlayerFromCharacter(model)
-								and not (viewModels and model:IsDescendantOf(viewModels)) then
-								table.insert(found, {
-									player = { Name = model.Name, DisplayName = model.Name }, char = model, hum = d, dummy = true,
-								})
-							end
-						end
-					end
-				end)
-				HX.dummies = found
+		-- training dummies and other NPCs: the game keeps them in EnemyController.Objects
+		-- (entities with .Model, .RootPart, .Humanoid), the same list Solix reads for its dummy targets
+		if not HX.enemyCtl and os.clock() >= (HX.enemyCtlTry or 0) then
+			HX.enemyCtlTry = os.clock() + 15
+			local ok, _, ctl = pcall(findModule, "EnemyController", nil, "Objects")
+			if ok and type(ctl) == "table" then
+				HX.enemyCtl = ctl
 			end
-			for _, e in ipairs(HX.dummies or {}) do
-				if e.hum.Parent then
-					table.insert(out, e)
+		end
+		local found = 0
+		local objects = HX.enemyCtl and HX.enemyCtl.Objects
+		if type(objects) == "table" then
+			for _, ent in pairs(objects) do
+				local model = type(ent) == "table" and ent.Model
+				if typeof(model) == "Instance" and model.Parent then
+					local hum = ent.Humanoid
+					if typeof(hum) ~= "Instance" then
+						hum = model:FindFirstChildOfClass("Humanoid")
+					end
+					if typeof(hum) ~= "Instance" then
+						local hp = tonumber(ent.Health) or 100
+						hum = { Health = hp, MaxHealth = math.max(tonumber(ent.MaxHealth) or hp, 1), Parent = model }
+					end
+					if hum then
+						found = found + 1
+						table.insert(out, {
+							player = { Name = model.Name, DisplayName = model.Name }, char = model, hum = hum, dummy = true,
+						})
+					end
 				end
 			end
 		end
+		HX.enemyCount = found
 		return out
 	end
 
@@ -19076,7 +19384,7 @@ PF.hx = (function()
 	-- custom text with {name} {damage} {dmg} {part} {weapon} {certainty}, lifetime clamped 0.1-5s, white toast.
 	function HX.hitNotify(info, dmg)
 		local name = info.player.Name
-		local damage = tostring(math.floor(tonumber(dmg) or 0))
+		local damage = tonumber(dmg) and tostring(math.floor(dmg)) or "?"
 		local part = info.partName or "HitboxBody"
 		if not info.partName then pcall(function()
 			local cam = Workspace.CurrentCamera
@@ -19111,6 +19419,16 @@ PF.hx = (function()
 	end
 
 	local function onHit(info, dmg)
+		-- the hook and the health watcher can both see one hit
+		HX.seen = HX.seen or setmetatable({}, { __mode = "k" })
+		local source = info.partName and "hook" or "health"
+		local prev = info.char and HX.seen[info.char]
+		if prev and prev.source ~= source and tick() - prev.at < 0.3 then
+			return
+		end
+		if info.char then
+			HX.seen[info.char] = { at = tick(), source = source }
+		end
 		if STATE.hsOn then
 			HX.playSound()
 		end
@@ -19118,7 +19436,12 @@ PF.hx = (function()
 			pcall(PF.hfx.hit, info.char)
 		end
 		if STATE.hnOn then
-			pcall(HX.hitNotify, info, dmg)
+			local ok, err = pcall(HX.hitNotify, info, dmg)
+			if ok then
+				HX.notifyCount = (HX.notifyCount or 0) + 1
+			else
+				HX.hitErr = tostring(err)
+			end
 		end
 	end
 
@@ -19143,14 +19466,22 @@ PF.hx = (function()
 	end
 
 	function HX.onRep(self, effect, part, dmg, head)
-		if type(self) ~= "table" or not self.IsLocalPlayer or typeof(part) ~= "Instance" or not part:IsA("BasePart") then
+		if type(self) ~= "table" or not self.IsLocalPlayer then
 			return
 		end
-		local isHit = effect == "DamageNumberEffect" or effect == "ClientDPSDummy"
-		if not isHit and type(effect) ~= "string" and type(dmg) == "number" then
-			isHit = true -- effect arrives as an enum value, not a name
+		HX.repCalls = (HX.repCalls or 0) + 1
+		if typeof(part) ~= "Instance" or not part:IsA("BasePart") then
+			return
 		end
-		if not isHit then
+		local name = effect
+		local r = getRivals()
+		if r and r.enum and type(r.enum.FromEnum) == "function" then
+			local ok, got = pcall(r.enum.FromEnum, r.enum, effect)
+			if ok and type(got) == "string" and got ~= "" then
+				name = got
+			end
+		end
+		if name ~= "DamageNumberEffect" and name ~= "ClientDPSDummy" then
 			return
 		end
 		local model = part:FindFirstAncestorOfClass("Model")
@@ -19163,40 +19494,146 @@ PF.hx = (function()
 		end
 		local owner = Players:GetPlayerFromCharacter(model)
 		HX.repHits = (HX.repHits or 0) + 1
-		pcall(onHit, {
+		HX.queue = HX.queue or {}
+		table.insert(HX.queue, { info = {
 			player = owner or { Name = model.Name },
 			char = model,
 			hum = model:FindFirstChildOfClass("Humanoid"),
 			partName = head == true and "Head" or normalPart(part.Name),
-		}, tonumber(dmg) or 0)
+		}, dmg = tonumber(dmg) or 0 })
+	end
+
+	function HX.drain(now)
+		local queue = HX.queue
+		if not queue or #queue == 0 then
+			return
+		end
+		HX.queue = {}
+		for _, q in ipairs(queue) do
+			if not Players:GetPlayerFromCharacter(q.info.char) then
+				HX.lastHit = { at = now, model = q.info.char }
+			end
+			local ok, err = pcall(onHit, q.info, q.dmg)
+			if not ok then
+				HX.hitErr = tostring(err)
+			end
+		end
+	end
+
+	function HX.rayModel(camera)
+		local params = RaycastParams.new()
+		params.FilterDescendantsInstances = { LocalPlayer.Character, Workspace:FindFirstChild("ViewModels") }
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		local result = Workspace:Raycast(camera.CFrame.Position, camera.CFrame.LookVector * 600, params)
+		local part = result and result.Instance
+		if not part then
+			return nil
+		end
+		local model = part:FindFirstAncestorOfClass("Model")
+		for _ = 1, 3 do
+			if not model or model == Workspace then
+				break
+			end
+			local hum = model:FindFirstChildOfClass("Humanoid")
+			if hum or model:FindFirstChild("HitboxBody") or model:FindFirstChild("HitboxHead") then
+				if Players:GetPlayerFromCharacter(model) then
+					return nil -- players are handled by the duel list
+				end
+				return model, part, hum
+			end
+			model = model:FindFirstAncestorOfClass("Model")
+		end
+		return nil
+	end
+
+	function HX.rayShot(camera, now)
+		if (HX.repHits or 0) > 0 or now - (HX.rayAt or 0) < 0.12 then
+			return
+		end
+		local model, part, hum = HX.rayModel(camera)
+		if not model then
+			return
+		end
+		HX.rayAt = now
+		HX.rayHits = (HX.rayHits or 0) + 1
+		HX.pending = HX.pending or {}
+		table.insert(HX.pending, { at = now, model = model, part = part.Name, hum = hum, hp = hum and hum.Health })
+	end
+
+	function HX.flushRay(now)
+		for i = #(HX.pending or {}), 1, -1 do
+			local q = HX.pending[i]
+			if now - q.at >= 0.1 then
+				table.remove(HX.pending, i)
+				local dmg = q.hum and q.hp - q.hum.Health
+				if dmg and dmg <= 0 then
+					dmg = nil -- this dummy keeps its health, the amount is unknown
+				end
+				pcall(onHit, {
+					player = { Name = q.model.Name }, char = q.model, hum = q.hum, partName = q.part,
+				}, dmg)
+			end
+		end
 	end
 
 	function HX.installRep()
-		local r = getRivals()
-		local fighter = r and r.fighterCtl and r.fighterCtl.LocalFighter
-		if type(fighter) ~= "table" then
+		if HX.rep and HX.rep.owner.ReplicateFromServer == HX.rep.wrap then
 			return
 		end
-		local owner, t = nil, fighter
-		for _ = 1, 6 do
-			if rawget(t, "ReplicateFromServer") ~= nil then
-				owner = t
+		local r = getRivals()
+		local fighter = r and r.fighterCtl and r.fighterCtl.LocalFighter
+		local cls = HX.fighterClass
+		if cls == nil and os.clock() >= (HX.fighterClassTry or 0) then
+			HX.fighterClassTry = os.clock() + 15
+			local ok, _, value = pcall(findModule, "ClientFighter", { "Modules", "ClientReplicatedClasses", "ClientFighter" }, nil)
+			if ok and type(value) == "table" then
+				HX.fighterClass = value
+				cls = value
+			end
+		end
+		local start = type(cls) == "table" and cls or fighter
+		if type(start) ~= "table" then
+			HX.repErr = "ClientFighter class not found"
+			return
+		end
+		local owner
+		for _, root in ipairs({ cls, fighter }) do
+			local t = type(root) == "table" and root or nil
+			for _ = 1, 6 do
+				if not t then
+					break
+				end
+				if rawget(t, "ReplicateFromServer") ~= nil then
+					owner = t
+					break
+				end
+				local mt = getmetatable(t)
+				t = type(mt) == "table" and type(mt.__index) == "table" and mt.__index or nil
+			end
+			if owner then
 				break
 			end
-			local mt = getmetatable(t)
-			t = type(mt) == "table" and type(mt.__index) == "table" and mt.__index or nil
-			if not t then
-				break
+		end
+		if not owner and type(fighter) == "table" then
+			local ok, method = pcall(function()
+				return fighter.ReplicateFromServer
+			end)
+			if ok and type(method) == "function" then
+				owner = fighter
 			end
 		end
 		if not owner then
-			HX.repErr = "ReplicateFromServer not found on the local fighter"
+			HX.repErr = "ReplicateFromServer not found (class " .. tostring(type(cls) == "table") .. ", fighter " .. tostring(type(fighter) == "table") .. ")"
 			return
 		end
 		if HX.rep and HX.rep.owner == owner and owner.ReplicateFromServer == HX.rep.wrap then
 			return
 		end
-		local orig = rawget(owner, "ReplicateFromServer")
+		local own = rawget(owner, "ReplicateFromServer")
+		local orig = own
+		if orig == nil then
+			orig = owner.ReplicateFromServer
+		end
 		if type(orig) ~= "function" then
 			return
 		end
@@ -19213,7 +19650,7 @@ PF.hx = (function()
 			owner.ReplicateFromServer = wrap
 		end)
 		if ok and owner.ReplicateFromServer == wrap then
-			HX.rep = { owner = owner, orig = orig, wrap = wrap }
+			HX.rep = { owner = owner, orig = orig, own = own, wrap = wrap }
 			HX.repErr = nil
 		else
 			HX.repErr = tostring(err or "assignment did not stick")
@@ -19284,24 +19721,30 @@ PF.hx = (function()
 		end
 		if item == HX.lastItem and ammo and HX.lastAmmo and ammo < HX.lastAmmo then
 			onShot(camera)
+			pcall(HX.rayShot, camera, now)
 		end
 		HX.lastItem, HX.lastAmmo = item, ammo
 		if UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
 			HX.lastShot = math.max(HX.lastShot, now - 0.8)
+			if not ammo then
+				pcall(HX.rayShot, camera, now)
+			end
 		end
 
+		HX.flushRay(now)
+		HX.drain(now)
 		-- hits: the game's own hit event when it could be hooked, otherwise the humanoid health-drop fallback
-		if now - (HX.repTry or 0) > 1 then
+		if now - (HX.repTry or 0) > 3 then
 			HX.repTry = now
 			pcall(HX.installRep)
 		end
 		for _, e in ipairs(list) do
-			local last = HX.hp[e.hum]
+			local last = HX.hp[e.char]
 			local hp = e.hum.Health
-			if not HX.rep and last and hp < last and now - HX.lastShot < 1.2 then
+			if (HX.repHits or 0) == 0 and last and hp < last and now - HX.lastShot < 1.2 then
 				pcall(onHit, e, last - hp)
 			end
-			HX.hp[e.hum] = hp
+			HX.hp[e.char] = hp
 		end
 
 		-- target = enemy closest to the crosshair
@@ -19318,6 +19761,19 @@ PF.hx = (function()
 				end
 			end
 		end
+		if not best or bestDist > 120 then
+			local model, _, hum = HX.rayModel(camera)
+			if not model and HX.lastHit and now - HX.lastHit.at < 2 and HX.lastHit.model.Parent then
+				model = HX.lastHit.model
+				hum = model:FindFirstChildOfClass("Humanoid")
+			end
+			if model then
+				best = {
+					player = { Name = model.Name, DisplayName = model.Name }, char = model,
+					hum = hum or { Health = 1, MaxHealth = 1 }, dummy = true,
+				}
+			end
+		end
 		HX.target = best
 
 		-- target highlight
@@ -19330,16 +19786,8 @@ PF.hx = (function()
 			setHighlight(nil)
 		end
 
-		-- target ui
-		if STATE.tuiOn and best then
-			tuiFrame.Visible = true
-			tuiName.Text = best.player.DisplayName ~= "" and best.player.DisplayName or best.player.Name
-			local frac = math.clamp(best.hum.Health / math.max(best.hum.MaxHealth, 1), 0, 1)
-			tuiBar.Size = UDim2.new(frac, 0, 1, 0)
-			tuiBar.BackgroundColor3 = Color3.fromRGB(255, 70, 70):Lerp(Color3.fromRGB(80, 255, 120), frac)
-		else
-			tuiFrame.Visible = false
-		end
+		-- target hud
+		pcall(PF.th.update, best)
 
 		-- indicators
 		local lines = {}
@@ -19379,11 +19827,12 @@ PF.hx = (function()
 		HX.dead = true
 		pcall(function()
 			if HX.rep and HX.rep.owner.ReplicateFromServer == HX.rep.wrap then
-				HX.rep.owner.ReplicateFromServer = HX.rep.orig
+				rawset(HX.rep.owner, "ReplicateFromServer", HX.rep.own)
 			end
 			HX.rep = nil
 			setHighlight(nil)
 			PF.hfx.shutdown()
+			PF.th.shutdown()
 			for _, t in ipairs(HX.tracers) do
 				t.part:Destroy()
 			end
@@ -20643,9 +21092,46 @@ ZgGaBWgWoFmAdgMSdgsGE5e+3wAAAABJRU5ErkJggg==
 				error(path .. " is not a Roblox .mesh file (an .obj or .fbx has to be uploaded as a mesh asset first, then use meshAsset)")
 			end
 			url = getcustomasset(path)
+			SK.paths = SK.paths or {}
+			SK.paths[cacheKey] = path
 		end
 		SK.files[cacheKey] = url
 		return url
+	end
+	local function compatMode()
+		if STATE.skCompat then
+			return true
+		end
+		local input = game:GetService("UserInputService")
+		return input.TouchEnabled and not input.KeyboardEnabled
+	end
+	-- a Part with a FileMesh: accepts getcustomasset urls on executors where CreateMeshPartAsync does not
+	local function buildSpecial(meshAsset, texAsset, nativeSize, center, partName)
+		local part = Instance.new("Part")
+		part.Size = nativeSize
+		part.Name = partName or NAME
+		part.Anchored, part.CanCollide, part.Massless = false, false, true
+		pcall(function()
+			part.CanQuery, part.CanTouch = false, false
+		end)
+		local mesh = Instance.new("SpecialMesh")
+		mesh.MeshType = Enum.MeshType.FileMesh
+		mesh.MeshId = meshAsset
+		mesh.TextureId = texAsset or ""
+		mesh.Parent = part
+		part:SetAttribute("__js_native", nativeSize)
+		part:SetAttribute("__js_center", center or Vector3.zero)
+		return part
+	end
+	-- a FileMesh is drawn at Scale times the file's own coordinates and is not re-centred like a MeshPart
+	local function fitSpecial(part)
+		local mesh = part:FindFirstChildOfClass("SpecialMesh")
+		local native, center = part:GetAttribute("__js_native"), part:GetAttribute("__js_center")
+		if mesh and native then
+			local k = part.Size.Magnitude / native.Magnitude
+			mesh.Scale = Vector3.new(k, k, k)
+			mesh.Offset = -(center or Vector3.zero) * k
+		end
 	end
 	local function build(meshAsset, texAsset, nativeSize, partName) -- can wait on the asset, so it only runs on its own thread
 		local created = nil
@@ -20801,6 +21287,7 @@ ZgGaBWgWoFmAdgMSdgsGE5e+3wAAAABJRU5ErkJggg==
 		if flip then
 			bodyCF = bodyCF * FLIP
 		end
+		fitSpecial(replacement)
 		replacement.CFrame = bodyCF
 		replacement.Parent = anchor.Parent
 		local weld = Instance.new("WeldConstraint")
@@ -20814,6 +21301,7 @@ ZgGaBWgWoFmAdgMSdgsGE5e+3wAAAABJRU5ErkJggg==
 				magPart.Size = magPart.Size * factor
 				magPart.Color = Color3.fromRGB(255, 255, 255)
 			end)
+			fitSpecial(magPart)
 			magPart.Name = NAME_MAG
 			magPart.CFrame = bodyCF * CFrame.new(mag.offset * factor)
 			magPart.Parent = anchor.Parent
@@ -20880,6 +21368,40 @@ ZgGaBWgWoFmAdgMSdgsGE5e+3wAAAABJRU5ErkJggg==
 				skin.size, skin.mag.size, skin.mag.offset = bodySize, magSize, magCenter - bodyCenter
 			end
 		end
+	end
+	local function templateFor(part, meshUrl, texUrl, partName)
+		local compat = compatMode()
+		local key = part.name .. (compat and "|sm" or "")
+		local template = SK.templates[key]
+		if template then
+			return template
+		end
+		if compat then
+			local path = SK.paths and SK.paths[part.name .. "|mesh"]
+			local size, center
+			if path and type(readfile) == "function" then
+				size, center = meshBounds(readfile(path))
+			end
+			size = size or part.size
+			assert(typeof(size) == "Vector3", "compat mode needs a version 2.00 .mesh file or a known size")
+			template = buildSpecial(meshUrl, texUrl, size, center, partName)
+		else
+			template = build(meshUrl, texUrl, part.size, partName)
+		end
+		SK.templates[key] = template
+		return template
+	end
+	function SK.status()
+		local errors = {}
+		for name, text in pairs(SK.err) do
+			errors[#errors + 1] = name .. ": " .. text
+		end
+		local _, model = equippedModel()
+		return "mode " .. (compatMode() and "compat (SpecialMesh)" or "MeshPart")
+			.. " | writefile " .. tostring(type(writefile) == "function") .. ", getcustomasset " .. tostring(type(getcustomasset or getsynasset) == "function")
+			.. " | viewmodel " .. (model and "found" or "not found")
+			.. " | applied " .. tostring(model ~= nil and model:GetAttribute("__js_key") ~= nil)
+			.. (#errors > 0 and (" | " .. table.concat(errors, "; ")) or "")
 	end
 	function SK.step(dt)
 		if SK.dead then
@@ -20950,7 +21472,7 @@ ZgGaBWgWoFmAdgMSdgsGE5e+3wAAAABJRU5ErkJggg==
 			end
 		end
 		local flip = (skin.flip == true) ~= (STATE.skFlip == true)
-		local key = skin.name .. "|" .. tostring(STATE.skScale) .. "|" .. tostring(flip)
+		local key = skin.name .. "|" .. tostring(STATE.skScale) .. "|" .. tostring(flip) .. "|" .. tostring(compatMode())
 		if not (mesh or tex) then
 			if current ~= nil then
 				clear(model)
@@ -20966,18 +21488,10 @@ ZgGaBWgWoFmAdgMSdgsGE5e+3wAAAABJRU5ErkJggg==
 				clear(model)
 				local done = false
 				if mesh then
-					local template = SK.templates[skin.name]
-					if not template then
-						template = build(mesh, tex, skin.size)
-						SK.templates[skin.name] = template
-					end
+					local template = templateFor(skin, mesh, tex, nil)
 					local magTemplate = nil
 					if magMesh and skin.mag then
-						magTemplate = SK.templates[skin.mag.name]
-						if not magTemplate then
-							magTemplate = build(magMesh, magTex, skin.mag.size, NAME_MAG)
-							SK.templates[skin.mag.name] = magTemplate
-						end
+						magTemplate = templateFor(skin.mag, magMesh, magTex, NAME_MAG)
 					end
 					if model.Parent and not SK.dead then
 						done = applyMesh(model, template, tonumber(STATE.skScale) or 1, flip, magTemplate, skin.mag)
@@ -24651,7 +25165,7 @@ local function buildUi()
 		Title = "Effect status",
 		Callback = function()
 			pcall(function()
-				XoneLib:Notify(PF.hfx.status() .. " | game hit hook: " .. (PF.hx.rep and ("on, " .. tostring(PF.hx.repHits or 0) .. " hits seen") or ("off (" .. tostring(PF.hx.repErr or "no local fighter yet") .. ")")), 8)
+				XoneLib:Notify(PF.hfx.status() .. " | notify " .. (STATE.hnOn and "on " or "off ") .. tostring(PF.hx.notifyCount or 0) .. (PF.hx.hitErr and (" err: " .. PF.hx.hitErr) or "") .. " | target ui " .. (STATE.tuiOn and "on" or "off") .. " | crosshair hits: " .. tostring(PF.hx.rayHits or 0) .. " | game hit hook: " .. "enemies " .. tostring(PF.hx.enemyCount or 0) .. (PF.hx.enemyCtl and "" or " (no EnemyController)") .. ", " .. (PF.hx.rep and ("on, " .. tostring(PF.hx.repCalls or 0) .. " events, " .. tostring(PF.hx.repHits or 0) .. " hits") or ("off (" .. tostring(PF.hx.repErr or "no local fighter yet") .. ")")), 8)
 			end)
 		end,
 	})
@@ -24686,7 +25200,13 @@ local function buildUi()
 	uiColor(worldTab, "Text color", "indColor")
 	uiSlider(worldTab, "Offset Y", "indOffsetY", -200, 200, 1)
 	worldTab:Section({ Title = "Target", Side = "right" })
-	uiToggle(worldTab, "Target UI", "tuiOn")
+	uiToggle(worldTab, "Target HUD", "tuiOn", "avatar, health, damage dealt and taken, ratio and the loadout of the target")
+	GATE.begin("tuiOn")
+	uiSlider(worldTab, "Offset X (%)", "tuiX", 0, 100, 1)
+	uiSlider(worldTab, "Offset Y (%)", "tuiY", 0, 100, 1)
+	uiSlider(worldTab, "UI scale (%)", "tuiScale", 50, 250, 1)
+	uiColor(worldTab, "Accent", "tuiAccent")
+	GATE.finish()
 	uiToggle(worldTab, "Target highlight", "thOn")
 	GATE.begin("thOn")
 	uiColor(worldTab, "Highlight fill", "thFill")
@@ -24832,6 +25352,14 @@ local function buildUi()
 		Value = STATE.skFlip,
 		Callback = function(v)
 			STATE.skFlip = v
+		end,
+	})
+	uiToggle(miscTab, "Mobile skin mode", "skCompat")
+	miscTab:Button({
+		Title = "Skin status",
+		Callback = function()
+			local ok, text = pcall(PF.sk.status)
+			XoneLib:Notify(ok and text or ("status failed: " .. tostring(text)), 10)
 		end,
 	})
 	GATE.finish()
